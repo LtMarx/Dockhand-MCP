@@ -1,0 +1,19 @@
+services:
+  dockhand-mcp:
+    build: .
+    image: dockhand-mcp:local
+    container_name: dockhand-mcp
+    restart: unless-stopped
+    ports:
+      - "${MCP_BIND_IP:-0.0.0.0}:8765:8765"
+    environment:
+      DOCKHAND_URL: ${DOCKHAND_URL:?e.g. http://192.168.1.10:3000}
+      DOCKHAND_TOKEN: ${DOCKHAND_TOKEN:-}
+      DOCKHAND_ENVIRONMENT: ${DOCKHAND_ENVIRONMENT:-}
+      DOCKHAND_WRITE_MODE: ${DOCKHAND_WRITE_MODE:-approve}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?create one with openssl rand -hex 32}
+    # The server needs no Docker socket, no disk and no privileges.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m

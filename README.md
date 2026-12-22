@@ -2,15 +2,46 @@
 
 Een eigen MCP-server waarmee Claude via [Dockhand](https://github.com/Finsys/dockhand) je Docker-hosts kan bekijken. Claude kan ook stacks en containers aanmaken of wijzigen, maar alleen nadat jij het plan hebt goedgekeurd.
 
-## Installeren
+## Installeren als container
+
+Maak eerst in Dockhand onder je profiel een API-token aan (begint met `dh_`). Dat kan alleen als inloggen in Dockhand aanstaat. Maak daarna een eigen toegangstoken voor de MCP-server:
+
+```bash
+openssl rand -hex 32
+```
+
+**Via Dockhand:** maak een Git-stack van deze repository met compose-bestand `compose.yaml`, zet bouwen bij deploy aan en vul deze variabelen in. Markeer beide tokens als geheim.
+
+| Variabele | Voorbeeld |
+|---|---|
+| `DOCKHAND_URL` | `http://192.168.1.10:3000` (niet `localhost`: dat is de container zelf) |
+| `DOCKHAND_TOKEN` | `dh_xxx` |
+| `MCP_AUTH_TOKEN` | het zelfgemaakte token |
+
+**Via de opdrachtregel:** kopieer `.env.example` naar `.env`, vul hem in en start:
+
+```bash
+docker compose up -d --build
+```
+
+**In de stack van Dockhand zelf:** neem de service uit `compose.yaml` over, met `build: https://github.com/LtMarx/Dockhand-MCP.git#main` en `DOCKHAND_URL: http://dockhand:3000` (de servicenaam van Dockhand). Een privérepository vraagt bij het bouwen om Git-toegang.
+
+Koppel daarna Claude Code:
+
+```bash
+claude mcp add --transport http dockhand http://192.168.1.10:8765/mcp \
+  --header "Authorization: Bearer HET_MCP_AUTH_TOKEN"
+```
+
+De container heeft geen Docker-socket, volumes of extra rechten nodig. Wie het `MCP_AUTH_TOKEN` heeft, kan ook wijzigingen goedkeuren. Het verkeer is onversleuteld: gebruik hem alleen op je eigen netwerk of via VPN, of zet er een reverse proxy met HTTPS voor. Zet de poort niet open naar internet.
+
+## Installeren zonder container
 
 Nodig: Node.js 20.3 of nieuwer, op de computer waar Claude draait. Die computer moet Dockhand kunnen bereiken.
 
 ```bash
 npm ci && npm run build
 ```
-
-Maak in Dockhand onder je profiel een API-token aan (begint met `dh_`). Dat kan alleen als inloggen in Dockhand aanstaat.
 
 **Claude Code:**
 
@@ -43,6 +74,10 @@ claude mcp add dockhand --scope user \
 | `DOCKHAND_TOKEN` | API-token; weglaten kan alleen als Dockhand geen login gebruikt |
 | `DOCKHAND_ENVIRONMENT` | Standaardomgeving, naam of id; handig bij meerdere hosts |
 | `DOCKHAND_WRITE_MODE` | `approve` (standaard), `client` of `off`, zie hieronder |
+| `MCP_TRANSPORT` | `stdio` (standaard) of `http`; de container gebruikt `http` |
+| `MCP_AUTH_TOKEN` | Verplicht bij `http`, minstens 32 tekens |
+| `MCP_PORT` | Poort bij `http`, standaard 8765 |
+| `MCP_BIND_IP` | Alleen in `compose.yaml`: het adres van de host waarop de poort opengaat |
 
 ## Goedkeuring van wijzigingen
 
@@ -69,7 +104,7 @@ Commando's uitvoeren in containers (`exec`) zit er bewust niet in.
 
 - **De token is krachtig.** In de gratis editie van Dockhand is elke gebruiker beheerder. De goedkeuring zit in deze server, niet in de token: een programma dat de token kan lezen, kan Dockhand rechtstreeks aanspreken. Bewaar hem dus niet in een project waarin Claude vrij commando's mag uitvoeren.
 - **Geheimen.** Variabelen die geheim zijn of zo heten, worden verborgen. Dat is een inschatting op naam. Logs en compose-bestanden gaan ongefilterd naar Claude, dus ook een wachtwoord dat daarin staat.
-- **Alleen lokaal.** De server draait via stdio en opent geen netwerkpoort.
+- **Netwerk.** Zonder container opent de server geen netwerkpoort. Als container luistert hij op poort 8765 en weigert hij alles zonder `MCP_AUTH_TOKEN`, behalve `/health`.
 
 ## Tools
 
