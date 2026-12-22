@@ -48,6 +48,8 @@ interface RequestOptions {
   body?: unknown;
   signal: AbortSignal;
   timeoutMs?: number;
+  /** Return the body as text, for endpoints that do not answer with JSON. */
+  asText?: boolean;
 }
 
 const READ_TIMEOUT_MS = 30_000;
@@ -103,6 +105,8 @@ export class DockhandClient {
         response.status
       );
     }
+
+    if (options.asText && response.ok) return text as T;
 
     let body: unknown;
     try {

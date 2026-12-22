@@ -35,6 +35,8 @@ claude mcp add --transport http dockhand http://192.168.1.10:8765/mcp \
 
 De container heeft geen Docker-socket, volumes of extra rechten nodig. Wie het `MCP_AUTH_TOKEN` heeft, kan ook wijzigingen goedkeuren. Het verkeer is onversleuteld: gebruik hem alleen op je eigen netwerk of via VPN, of zet er een reverse proxy met HTTPS voor. Zet de poort niet open naar internet.
 
+De container heeft een health check die elke 30 seconden kijkt of de server antwoordt. Een storing bij Dockhand telt daarin bewust niet mee; daarvoor is de tool `dockhand_check_connection`.
+
 ## Installeren zonder container
 
 Nodig: Node.js 20.3 of nieuwer, op de computer waar Claude draait. Die computer moet Dockhand kunnen bereiken.
@@ -108,9 +110,35 @@ Commando's uitvoeren in containers (`exec`) zit er bewust niet in.
 
 ## Tools
 
-Lezen: `dockhand_list_environments`, `_list_containers`, `_get_container`, `_get_logs`, `_get_stats`, `_list_stacks`, `_get_stack`, `_validate_compose`, `_list_resources`, `_list_updates`, `_list_events`, `_get_job`.
+Alle namen beginnen met `dockhand_`.
 
-Wijzigen: `dockhand_create_stack`, `_update_stack`, `_stack_action`, `_create_container`, `_container_action`.
+**Lezen**
+
+| Tool | Wat |
+|---|---|
+| `check_connection` | Is Dockhand bereikbaar, werkt het token, welke hosts zijn online |
+| `list_environments` | Hosts met overzicht |
+| `list_containers`, `get_container`, `get_logs`, `get_stats` | Containers, logs, CPU en geheugen |
+| `list_stacks`, `get_stack`, `validate_compose` | Stacks en compose-bestanden |
+| `get_deploys` | Deploygeschiedenis en deploylogs |
+| `review_git_stack` | Wat een Git-stack bij de volgende deploy krijgt |
+| `list_resources`, `get_disk_usage` | Images, netwerken, volumes en schijfgebruik |
+| `list_updates`, `list_vulnerabilities`, `list_events`, `get_job` | Updates, kwetsbaarheden, gebeurtenissen, lopende taken |
+
+**Wijzigen, na goedkeuring**
+
+| Tool | Wat |
+|---|---|
+| `create_stack`, `update_stack`, `stack_action` | Stacks |
+| `update_stack_variables` | Variabelen van een bestaande stack |
+| `deploy_git_stack` | Nieuwste commit ophalen en deployen |
+| `create_container`, `container_action` | Losse containers |
+| `scan_images` | Images scannen op kwetsbaarheden |
+| `prune_images` | Ongebruikte images opruimen |
+
+`check_updates` vraagt geen goedkeuring: hij raadpleegt alleen de registries en ververst de lijst in Dockhand. In de stand `off` bestaat hij niet.
+
+Draait deze server zelf als Git-stack en laat je Claude die deployen, dan valt de verbinding even weg omdat de container opnieuw start. De deploy loopt in Dockhand door.
 
 ## Ontwikkelen
 

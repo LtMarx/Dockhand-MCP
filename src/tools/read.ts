@@ -12,9 +12,9 @@ export const stackName = z
   .string()
   .regex(/^[a-z0-9][a-z0-9_-]*$/, "lowercase letters, digits, - and _ only, starting with a letter or digit")
   .max(100);
-const limit = z.number().int().min(1).max(200).default(50).describe("Maximum number of items");
-const offset = z.number().int().min(0).default(0).describe("Items to skip; use next_offset of the previous page");
-const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+export const limit = z.number().int().min(1).max(200).default(50).describe("Maximum number of items");
+export const offset = z.number().int().min(0).default(0).describe("Items to skip; use next_offset of the previous page");
+export const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 interface Inspect {
   Id: string;
@@ -47,7 +47,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "List environments",
       description: "List the Docker hosts (environments) Dockhand manages, with a health overview: container, image, volume and stack counts and CPU/memory. Good first call for 'how are my servers doing?'.",
       inputSchema: z.strictObject({}),
-      annotations
+      annotations: readAnnotations
     },
     async (_args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -86,7 +86,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
         limit,
         offset
       }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -125,7 +125,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "Container details",
       description: "Details of one container: state, exit code, health check output, mounts, networks, limits and environment variables. Values that look like secrets are hidden. Use this together with the logs to find out why a container fails.",
       inputSchema: z.strictObject({ environment, container: z.string().min(1).describe("Container name or id") }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -182,7 +182,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
         until: z.string().optional().describe("Only lines before this moment, same format"),
         contains: z.string().optional().describe("Keep only lines with this text (case-insensitive), searched within `lines`")
       }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -225,7 +225,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
         limit,
         offset
       }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -247,7 +247,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "List stacks",
       description: "List compose stacks with their status and services.",
       inputSchema: z.strictObject({ environment, limit, offset }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -269,7 +269,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "Stack compose file",
       description: "Read a stack's compose file and its variables. Read this before dockhand_update_stack. Variables that are or look secret are hidden, but the compose file is returned as it is, including any secret typed directly into it.",
       inputSchema: z.strictObject({ environment, stack: stackName }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -298,7 +298,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
         compose: z.string().min(1).describe("Full compose YAML"),
         existing: z.boolean().default(false).describe("True when this replaces the file of a stack that already exists")
       }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       assertSelfContained(args.compose);
@@ -320,7 +320,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "List images, networks or volumes",
       description: "List the images, networks or volumes of an environment.",
       inputSchema: z.strictObject({ environment, kind: z.enum(["images", "networks", "volumes"]), limit, offset }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -335,7 +335,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "List available image updates",
       description: "List containers for which Dockhand's last check found a newer image. Reads the stored result; does not start a new check.",
       inputSchema: z.strictObject({ environment, limit, offset }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -360,7 +360,7 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
         limit,
         offset
       }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
@@ -387,11 +387,12 @@ export function registerReadTools(server: McpServer, dockhand: DockhandClient): 
       title: "Progress of a running change",
       description: "Status and log of a change that was still running when its tool call returned a job id. Dockhand forgets finished jobs after about ten minutes.",
       inputSchema: z.strictObject({ job_id: z.uuid() }),
-      annotations
+      annotations: readAnnotations
     },
     async (args, ctx) => {
       const job = await dockhand.job(args.job_id, ctx.mcpReq.signal);
-      return json({ status: job.status, result: job.result, log: jobLog(job) });
+      const result = JSON.stringify(job.result ?? null).length > CHARACTER_LIMIT ? "(too long to show; use the matching list tool)" : job.result;
+      return json({ status: job.status, result, log: jobLog(job) });
     }
   );
 }

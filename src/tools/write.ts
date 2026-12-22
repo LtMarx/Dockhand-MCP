@@ -11,17 +11,34 @@ import { environment, stackName } from "./read.js";
 // The person approving must be able to see the whole file, so larger ones are refused, not cut.
 const MAX_COMPOSE = 20_000;
 const compose = z.string().min(1).max(MAX_COMPOSE).describe("Full compose YAML. Pin image versions; keep secrets out and refer to them as ${NAME}");
-const annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
-const APPROVAL_NOTE = " The user is shown the exact plan and must approve it before anything happens.";
+export const writeAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+export const APPROVAL_NOTE = " The user is shown the exact plan and must approve it before anything happens.";
 
-const EnvVar = z.strictObject({
+export const EnvVar = z.strictObject({
   key: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
   value: z.string().regex(/^[^\r\n]*$/, "one line only"),
   secret: z.boolean().default(false).describe("True for passwords, tokens and keys: stored by Dockhand instead of in the .env file")
 });
 
-function bullets(title: string, lines: string[]): string {
+export function bullets(title: string, lines: string[]): string {
   return lines.length ? `\n${title}:\n${lines.map(l => `- ${l}`).join("\n")}\n` : "";
+}
+
+/** The extra argument that exists only in client mode. */
+export function confirmationInput(mode: WriteMode) {
+  return mode === "client"
+    ? { confirmation_code: z.string().optional().describe("Leave out for the preview. Fill in only after the user said yes to that preview") }
+    : {};
+}
+export const codeOf = (args: object) => (args as { confirmation_code?: string }).confirmation_code;
+
+export async function runChange(dockhand: DockhandClient, what: string, segments: string[], options: Parameters<DockhandClient["change"]>[1]): Promise<CallToolResult> {
+  const result = await dockhand.change(segments, options);
+  return json({
+    result: result.finished ? `Done: ${what}` : `Still running: ${what}. Follow it with dockhand_get_job.`,
+    job_id: result.finished ? undefined : result.jobId,
+    details: result.output
+  });
 }
 
 /** Host-access risks of a standalone container; Dockhand's own checker only covers compose files. */
@@ -47,20 +64,9 @@ export function containerRisks(spec: { image: string; volumes: string[]; network
 }
 
 export function registerWriteTools(server: McpServer, dockhand: DockhandClient, mode: WriteMode, approvals: ApprovalStore): void {
-  const confirmation =
-    mode === "client"
-      ? { confirmation_code: z.string().optional().describe("Leave out for the preview. Fill in only after the user said yes to that preview") }
-      : {};
-  const codeOf = (args: object) => (args as { confirmation_code?: string }).confirmation_code;
+  const confirmation = confirmationInput(mode);
 
-  async function run(what: string, segments: string[], options: Parameters<DockhandClient["change"]>[1]): Promise<CallToolResult> {
-    const result = await dockhand.change(segments, options);
-    return json({
-      result: result.finished ? `Done: ${what}` : `Still running: ${what}. Follow it with dockhand_get_job.`,
-      job_id: result.finished ? undefined : result.jobId,
-      details: result.output
-    });
-  }
+  const run = (what: string, segments: string[], options: Parameters<DockhandClient["change"]>[1]) => runChange(dockhand, what, segments, options);
 
   async function validation(env: Environment, stack: string, content: string, existing: boolean, envVars: Record<string, string>, signal: AbortSignal): Promise<string> {
     try {
@@ -115,7 +121,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         start: z.boolean().default(true).describe("Start right away; false only saves the files"),
         ...confirmation
       }),
-      annotations
+      annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -154,7 +160,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         redeploy: z.boolean().default(true).describe("Apply right away; false only saves the file"),
         ...confirmation
       }),
-      annotations
+      annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -200,7 +206,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         pull_images: z.boolean().default(false).describe("Only for deploy: fetch newer images first"),
         ...confirmation
       }),
-      annotations
+      annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -254,7 +260,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         start: z.boolean().default(true),
         ...confirmation
       }),
-      annotations
+      annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
@@ -312,7 +318,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         action: z.enum(["start", "stop", "restart", "pause", "unpause", "remove"]),
         ...confirmation
       }),
-      annotations
+      annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;

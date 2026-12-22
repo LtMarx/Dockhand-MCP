@@ -16,6 +16,13 @@ export class MockDockhand {
   composeHash = "hash-1";
   unreachable = false;
   failDeploy = false;
+  envFile = "# keep me\nTZ=UTC\nLEVEL=info\n";
+  failStoredVariables = false;
+  images = [
+    { id: "sha256:" + "1".repeat(64), tags: ["nginx:1.27"], size: 2e8, containers: 1 },
+    { id: "sha256:" + "2".repeat(64), tags: ["old:1"], size: 3e9, containers: 0 },
+    { id: "sha256:" + "3".repeat(64), tags: [], size: 1e9, containers: 0 }
+  ];
   url = "";
   private server?: Server;
 
@@ -41,8 +48,8 @@ export class MockDockhand {
       const call = { method: req.method!, path: url.pathname.replace(/^\/api/, ""), query: Object.fromEntries(url.searchParams), body: raw ? JSON.parse(raw) : undefined };
       this.calls.push(call);
       const [status, body, headers] =
-        req.headers.authorization === "Bearer dh_test" ? this.route(call) : [401, { error: "Unauthorized" }];
-      res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+        call.path === "/health" || req.headers.authorization === "Bearer dh_test" ? this.route(call) : [401, { error: "Unauthorized" }];
+      res.writeHead(status, { "content-type": "application/json", ...headers }).end(typeof body === "string" ? body : JSON.stringify(body));
     });
     await new Promise<void>(resolve => this.server!.listen(0, "127.0.0.1", resolve));
     this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
@@ -83,7 +90,10 @@ export class MockDockhand {
       case "GET /stacks":
         if (!name) return [200, down ? [] : this.stacks, down];
         if (action === "compose") return [200, { content: "services:\n  web:\n    image: nginx:1.27\n", hash: this.composeHash }];
-        if (action === "env") return [200, { variables: [{ key: "TZ", value: "UTC", isSecret: false }, { key: "X", value: "***", isSecret: true }] }];
+        if (action === "env" && path.endsWith("/raw")) return [200, { content: this.envFile, hash: `env:${this.envFile}` }];
+        if (action === "env") return [200, { variables: [{ key: "TZ", value: "UTC", isSecret: false }, { key: "LEVEL", value: "info", isSecret: false }, { key: "X", value: "***", isSecret: true }] }];
+        if (action === "deploys" && path.endsWith("/log")) return [200, "plain \u001b[31mlog"];
+        if (action === "deploys") return [200, { runs: [{ id: 7, status: "failed", triggeredBy: "manual", triggeredAt: "2026-01-01", errorMessage: "port in use" }] }];
         if (action === "delete-preview") {
           const known = this.stacks.find(s => s.name === name);
           return [200, { sourceType: known?.sourceType ?? null, stackDir: known ? `/data/stacks/${name}` : (this.orphans[name] ?? null), gitDir: null, namedVolumes: [] }];
@@ -93,7 +103,39 @@ export class MockDockhand {
         if (action === "validate") return [200, { findings: [{ severity: "info", message: "No health check" }, { severity: "error", message: "Mounts docker.sock" }] }];
         return [200, !name && body.start === false ? { success: true, started: false } : { jobId: job }];
       case "PUT /stacks":
+        if (path.endsWith("/env/raw")) {
+          if (body.expectedHash !== `env:${this.envFile}`) return [409, { error: "The .env file changed on disk since it was opened" }];
+          this.envFile = body.content;
+          return [200, { success: true }];
+        }
+        if (action === "env") return this.failStoredVariables ? [500, { error: "Failed to set environment variables" }] : [200, { success: true }];
         if (body.expectedHash !== this.composeHash) return [409, { error: "The compose file changed on disk since it was opened" }];
+        return [200, { jobId: job }];
+      case "GET /health":
+        return [200, { status: "ok" }];
+      case "GET /images":
+        return [200, this.images];
+      case "GET /system":
+        return [200, { diskUsage: { LayersSize: 4e9, Containers: [{ SizeRw: 1e9 }], Volumes: [{ Name: "data", UsageData: { Size: 5e9, RefCount: 0 } }], BuildCache: null } }];
+      case "GET /vulnerabilities":
+        if (name === "count") return [200, { groups: [{ name: "web", critical: 1 }] }];
+        return [200, { total: 120, findings: [{ cve: "CVE-1", severity: "critical", package: "ssl", installedVersion: "1", fixedVersion: "", imageName: "nginx:1.27" }] }];
+      case "GET /git":
+        if (path.endsWith("/review")) {
+          return [200, {
+            state: "changes", branch: "main", deployedCommit: "aaa", availableCommit: this.composeHash, composePath: "compose.yaml",
+            commits: [{ shortSha: "bbb", author: "Jan", date: "2026-01-01", subject: "bump" }],
+            files: [
+              { path: "big.lock", status: "modified", oldContent: "", newContent: "x\n".repeat(20000) },
+              { path: "compose.yaml", status: "modified", oldContent: "image: a:1\n", newContent: "image: a:2\n" }
+            ]
+          }];
+        }
+        return [200, [{ id: 5, stackName: "fromgit", environmentId: 1 }]];
+      case "POST /git":
+      case "POST /images":
+      case "POST /vulnerabilities":
+      case "POST /prune":
         return [200, { jobId: job }];
       case "POST /containers":
       case "DELETE /containers":

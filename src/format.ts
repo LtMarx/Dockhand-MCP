@@ -43,17 +43,14 @@ export function json(value: unknown): CallToolResult {
 
 /** One page of a list, shortened by whole items until it fits the character limit. */
 export function page<T>(all: T[], limit: number, offset: number, extra: Record<string, unknown> = {}): CallToolResult {
-  let items = all.slice(offset, offset + limit);
+  return pageOf(all.slice(offset, offset + limit), all.length, offset, extra);
+}
+
+/** The same for a page that was already cut to size upstream. */
+export function pageOf<T>(items: T[], total: number, offset: number, extra: Record<string, unknown> = {}): CallToolResult {
   for (;;) {
     const next = offset + items.length;
-    const result = json({
-      ...extra,
-      total: all.length,
-      offset,
-      count: items.length,
-      ...(next < all.length ? { next_offset: next } : {}),
-      items
-    });
+    const result = json({ ...extra, total, offset, count: items.length, ...(next < total ? { next_offset: next } : {}), items });
     const block = result.content[0];
     if (items.length <= 1 || (block.type === "text" && block.text.length <= CHARACTER_LIMIT)) return result;
     items = items.slice(0, Math.ceil(items.length / 2));

@@ -1,6 +1,6 @@
 {
   "name": "dockhand-mcp-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "MCP server for Dockhand: inspect Docker hosts, and change them only after human approval",
   "type": "module",
