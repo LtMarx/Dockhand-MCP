@@ -1,18 +1,15 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { createTwoFilesPatch } from "diff";
 import * as z from "zod/v4";
-import { type ApprovalStore, withApproval } from "../approval.js";
 import { assertSelfContained } from "../compose.js";
-import type { WriteMode } from "../config.js";
 import { type DockhandClient, DockhandError, type Environment } from "../dockhand.js";
-import { json, maskCommand, maskValue } from "../format.js";
+import { json } from "../format.js";
 import { environment, stackName } from "./read.js";
 
-// The person approving must be able to see the whole file, so larger ones are refused, not cut.
+// Keeps a file small enough to be read back whole with dockhand_get_stack.
 const MAX_COMPOSE = 20_000;
 const compose = z.string().min(1).max(MAX_COMPOSE).describe("Full compose YAML. Pin image versions; keep secrets out and refer to them as ${NAME}");
 export const writeAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
-export const APPROVAL_NOTE = " The user is shown the exact plan and must approve it before anything happens.";
 
 export const EnvVar = z.strictObject({
   key: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
@@ -24,19 +21,18 @@ export function bullets(title: string, lines: string[]): string {
   return lines.length ? `\n${title}:\n${lines.map(l => `- ${l}`).join("\n")}\n` : "";
 }
 
-/** The extra argument that exists only in client mode. */
-export function confirmationInput(mode: WriteMode) {
-  return mode === "client"
-    ? { confirmation_code: z.string().optional().describe("Leave out for the preview. Fill in only after the user said yes to that preview") }
-    : {};
-}
-export const codeOf = (args: object) => (args as { confirmation_code?: string }).confirmation_code;
-
-export async function runChange(dockhand: DockhandClient, what: string, segments: string[], options: Parameters<DockhandClient["change"]>[1]): Promise<CallToolResult> {
+export async function runChange(
+  dockhand: DockhandClient,
+  what: string,
+  segments: string[],
+  options: Parameters<DockhandClient["change"]>[1],
+  extra: Record<string, unknown> = {}
+): Promise<CallToolResult> {
   const result = await dockhand.change(segments, options);
   return json({
     result: result.finished ? `Done: ${what}` : `Still running: ${what}. Follow it with dockhand_get_job.`,
     job_id: result.finished ? undefined : result.jobId,
+    ...extra,
     details: result.output
   });
 }
@@ -63,29 +59,20 @@ export function containerRisks(spec: { image: string; volumes: string[]; network
   return risks;
 }
 
-export function registerWriteTools(server: McpServer, dockhand: DockhandClient, mode: WriteMode, approvals: ApprovalStore): void {
-  const confirmation = confirmationInput(mode);
-
-  const run = (what: string, segments: string[], options: Parameters<DockhandClient["change"]>[1]) => runChange(dockhand, what, segments, options);
-
-  async function validation(env: Environment, stack: string, content: string, existing: boolean, envVars: Record<string, string>, signal: AbortSignal): Promise<string> {
+export function registerWriteTools(server: McpServer, dockhand: DockhandClient): void {
+  async function validation(env: Environment, stack: string, content: string, existing: boolean, envVars: Record<string, string>, signal: AbortSignal): Promise<string[]> {
     try {
       const { findings } = await dockhand.request<{ findings: { severity: string; service?: string; message: string }[] }>(
         ["stacks", stack, "validate"],
         { method: "POST", query: { env: env.id }, body: { compose: content, existing, envVars }, signal, timeoutMs: 60_000 }
       );
       const rank: Record<string, number> = { error: 0, warn: 1, info: 2 };
-      return (
-        bullets(
-          "Findings of Dockhand's checker",
-          findings
-            .sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3))
-            .map(f => `${f.severity.toUpperCase()}: ${f.message}`)
-        ) || "\nDockhand's checker found no problems.\n"
-      );
+      return findings
+        .sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3))
+        .map(f => `${f.severity.toUpperCase()}: ${f.message}`);
     } catch (error) {
       if (signal.aborted) throw error;
-      return "\nWARNING: Dockhand's checker did not work, so this file has not been checked.\n";
+      return ["WARNING: Dockhand's checker did not work, so this file has not been checked."];
     }
   }
 
@@ -112,14 +99,13 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
     "dockhand_create_stack",
     {
       title: "Create a stack",
-      description: "Create a new compose stack and optionally start it. Never overwrites an existing stack." + APPROVAL_NOTE,
+      description: "Create a new compose stack and optionally start it. Never overwrites an existing stack.",
       inputSchema: z.strictObject({
         environment,
         name: stackName.describe("Name of the new stack"),
         compose,
         variables: z.array(EnvVar).max(100).default([]).describe("Variables for ${NAME} in the compose file"),
-        start: z.boolean().default(true).describe("Start right away; false only saves the files"),
-        ...confirmation
+        start: z.boolean().default(true).describe("Start right away; false only saves the files")
       }),
       annotations: writeAnnotations
     },
@@ -135,16 +121,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         start: args.start
       };
       const findings = await validation(env, args.name, args.compose, false, Object.fromEntries(args.variables.map(v => [v.key, v.value])), signal);
-      const summary =
-        `CREATE STACK "${args.name}" on ${env.name}${args.start ? " and start it" : " (files only, not started)"}\n` +
-        findings +
-        bullets("Variables", args.variables.map(v => `${v.key}=${v.secret ? "[hidden]" : maskValue(v.key, v.value)}`)) +
-        `\nCompose file:\n${args.compose}`;
-      return withApproval(mode, approvals, server, ctx, {
-        summary,
-        payload: { env: env.id, body },
-        execute: () => run(`stack ${args.name} created on ${env.name}`, ["stacks"], { method: "POST", query: { env: env.id }, body, signal })
-      }, codeOf(args));
+      return runChange(dockhand, `stack ${args.name} created on ${env.name}`, ["stacks"], { method: "POST", query: { env: env.id }, body, signal }, { findings });
     }
   );
 
@@ -152,13 +129,12 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
     "dockhand_update_stack",
     {
       title: "Change a stack's compose file",
-      description: "Replace the compose file of an existing stack and optionally redeploy it. Read the current file with dockhand_get_stack first and send the complete new file. The user sees the differences." + APPROVAL_NOTE,
+      description: "Replace the compose file of an existing stack and optionally redeploy it. Read the current file with dockhand_get_stack first and send the complete new file.",
       inputSchema: z.strictObject({
         environment,
         stack: stackName,
         compose,
-        redeploy: z.boolean().default(true).describe("Apply right away; false only saves the file"),
-        ...confirmation
+        redeploy: z.boolean().default(true).describe("Apply right away; false only saves the file")
       }),
       annotations: writeAnnotations
     },
@@ -177,34 +153,26 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
       const findings = await validation(env, args.stack, args.compose, true, Object.fromEntries(vars.variables.map(v => [v.key, v.value])), signal);
       const diff = createTwoFilesPatch("current", "new", current.content, args.compose, "", "", { context: 3 });
       const body = { content: args.compose, expectedHash: current.hash, restart: args.redeploy };
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `CHANGE STACK "${args.stack}" on ${env.name}${args.redeploy ? " and redeploy it (its containers are recreated, with a short interruption)" : " (save only)"}\n` +
-          `${findings}\nDifferences:\n${diff}`,
-        payload: { env: env.id, stack: args.stack, body },
-        execute: () => run(`stack ${args.stack} changed on ${env.name}`, ["stacks", args.stack, "compose"], { method: "PUT", query: { env: env.id }, body, signal })
-      }, codeOf(args));
+      return runChange(
+        dockhand,
+        `stack ${args.stack} changed on ${env.name}`,
+        ["stacks", args.stack, "compose"],
+        { method: "PUT", query: { env: env.id }, body, signal },
+        { findings, differences: diff }
+      );
     }
   );
 
-  const stackEffects = {
-    start: "Starts the stack.",
-    stop: "Stops all containers of the stack. They can be started again.",
-    restart: "Restarts all containers of the stack, with a short interruption.",
-    deploy: "Applies the saved compose file; changed containers are recreated.",
-    down: "Stops and REMOVES all containers of the stack. Volumes and files stay."
-  };
   server.registerTool(
     "dockhand_stack_action",
     {
       title: "Start, stop or redeploy a stack",
-      description: "Start, stop, restart, deploy (compose up) or take down (compose down, keeps volumes and files) an existing stack. To update images use action=deploy with pull_images=true." + APPROVAL_NOTE,
+      description: "Start, stop, restart, deploy (compose up) or take down (compose down, keeps volumes and files) an existing stack. To update images use action=deploy with pull_images=true.",
       inputSchema: z.strictObject({
         environment,
         stack: stackName,
         action: z.enum(["start", "stop", "restart", "deploy", "down"]),
-        pull_images: z.boolean().default(false).describe("Only for deploy: fetch newer images first"),
-        ...confirmation
+        pull_images: z.boolean().default(false).describe("Only for deploy: fetch newer images first")
       }),
       annotations: writeAnnotations
     },
@@ -215,15 +183,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
       const stack = await dockhand.stack(env, args.stack, signal);
       if (stack.ownStack) throw new DockhandError("Refused: Dockhand itself runs in this stack.");
       const body = args.action === "deploy" ? { pull: args.pull_images } : args.action === "down" ? { removeVolumes: false } : {};
-      const containers = (stack.containerDetails ?? []).map(c => `${c.name} (${c.image}, ${c.state})`);
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `${args.action.toUpperCase()} STACK "${args.stack}" on ${env.name}\n\n${stackEffects[args.action]}` +
-          `${args.pull_images ? " Newer images are fetched first." : ""}\n` +
-          bullets("Containers now", containers),
-        payload: { env: env.id, stack: args.stack, action: args.action, body },
-        execute: () => run(`${args.action} of stack ${args.stack} on ${env.name}`, ["stacks", args.stack, args.action], { method: "POST", query: { env: env.id }, body, signal })
-      }, codeOf(args));
+      return runChange(dockhand, `${args.action} of stack ${args.stack} on ${env.name}`, ["stacks", args.stack, args.action], { method: "POST", query: { env: env.id }, body, signal });
     }
   );
 
@@ -231,7 +191,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
     "dockhand_create_container",
     {
       title: "Create a container",
-      description: "Create a single container; the image is fetched if needed. Prefer dockhand_create_stack for anything that should last, as a compose file can be read and changed later. Privileged containers are not supported." + APPROVAL_NOTE,
+      description: "Create a single container; the image is fetched if needed. Prefer dockhand_create_stack for anything that should last, as a compose file can be read and changed later. Privileged containers are not supported.",
       inputSchema: z.strictObject({
         environment,
         name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/).max(100),
@@ -257,8 +217,7 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         restart_policy: z.enum(["no", "unless-stopped", "always", "on-failure"]).default("unless-stopped"),
         network: z.string().regex(/^[a-zA-Z0-9][\w.-]*$/).optional().describe("Name of an existing network"),
         memory_mb: z.number().int().min(6).optional().describe("Memory limit in MB"),
-        start: z.boolean().default(true),
-        ...confirmation
+        start: z.boolean().default(true)
       }),
       annotations: writeAnnotations
     },
@@ -282,41 +241,19 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
         memory: args.memory_mb === undefined ? undefined : args.memory_mb * 1024 * 1024,
         startAfterCreate: args.start
       };
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `CREATE CONTAINER "${args.name}" on ${env.name}${args.start ? " and start it" : " (not started)"}\n\nImage: ${args.image}\n` +
-          `Restart policy: ${args.restart_policy}\n` +
-          (args.network ? `Network: ${args.network}\n` : "") +
-          (args.memory_mb ? `Memory limit: ${args.memory_mb} MB\n` : "") +
-          (args.command ? `Command: ${JSON.stringify(maskCommand(args.command))}\n` : "") +
-          bullets("Points of attention", containerRisks(args)) +
-          bullets("Ports (host -> container)", args.ports.map((p, i) => `${p.host_ip ?? "all addresses"}:${p.host_port} -> ${portKeys[i]}`)) +
-          bullets("Volumes", args.volumes) +
-          bullets("Variables", args.variables.map(v => `${v.key}=${maskValue(v.key, v.value)}`)),
-        payload: { env: env.id, body },
-        execute: () => run(`container ${args.name} created on ${env.name}`, ["containers"], { method: "POST", query: { env: env.id }, body, signal })
-      }, codeOf(args));
+      return runChange(dockhand, `container ${args.name} created on ${env.name}`, ["containers"], { method: "POST", query: { env: env.id }, body, signal }, { points_of_attention: containerRisks(args) });
     }
   );
 
-  const containerEffects = {
-    start: "Starts the container.",
-    stop: "Stops the container. It can be started again.",
-    restart: "Restarts the container, with a short interruption.",
-    pause: "Freezes the container until it is unpaused.",
-    unpause: "Lets the container continue.",
-    remove: "REMOVES the container for good, with everything stored inside it. Volumes stay."
-  };
   server.registerTool(
     "dockhand_container_action",
     {
       title: "Start, stop or remove a container",
-      description: "Start, stop, restart, pause, unpause or remove one container. A running container must be stopped before it can be removed. For containers of a stack, prefer dockhand_stack_action." + APPROVAL_NOTE,
+      description: "Start, stop, restart, pause, unpause or remove one container. A running container must be stopped before it can be removed. For containers of a stack, prefer dockhand_stack_action.",
       inputSchema: z.strictObject({
         environment,
         container: z.string().min(1).describe("Container name or id"),
-        action: z.enum(["start", "stop", "restart", "pause", "unpause", "remove"]),
-        ...confirmation
+        action: z.enum(["start", "stop", "restart", "pause", "unpause", "remove"])
       }),
       annotations: writeAnnotations
     },
@@ -329,21 +266,12 @@ export function registerWriteTools(server: McpServer, dockhand: DockhandClient, 
       if (remove && ["running", "paused", "restarting"].includes(container.state)) {
         throw new DockhandError(`${container.name} is ${container.state}. Stop it first, then remove it.`);
       }
-      const stack = container.labels?.["com.docker.compose.project"];
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `${args.action.toUpperCase()} CONTAINER "${container.name}" on ${env.name}\n\n${containerEffects[args.action]}\n\n` +
-          `Image: ${container.image}\nState: ${container.state}\nId: ${container.id.slice(0, 12)}` +
-          (stack ? `\nPart of stack: ${stack}` : ""),
-        payload: { env: env.id, id: container.id, action: args.action },
-        // The full id, not the name: a container recreated under the same name is not what was approved.
-        execute: () =>
-          run(`${args.action} of container ${container.name} on ${env.name}`, remove ? ["containers", container.id] : ["containers", container.id, args.action], {
-            method: remove ? "DELETE" : "POST",
-            query: { env: env.id },
-            signal
-          })
-      }, codeOf(args));
+      return runChange(
+        dockhand,
+        `${args.action} of container ${container.name} on ${env.name}`,
+        remove ? ["containers", container.id] : ["containers", container.id, args.action],
+        { method: remove ? "DELETE" : "POST", query: { env: env.id }, signal }
+      );
     }
   );
 }

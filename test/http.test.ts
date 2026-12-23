@@ -33,12 +33,8 @@ after(() => {
   mock.stop();
 });
 
-async function connect(era: "auto" | "legacy", approve?: boolean): Promise<Client> {
-  const client = new Client(
-    { name: "test", version: "1" },
-    { versionNegotiation: { mode: era }, capabilities: approve === undefined ? {} : { elicitation: { form: {} } } }
-  );
-  if (approve !== undefined) client.setRequestHandler("elicitation/create", async () => ({ action: "accept", content: { approve } }));
+async function connect(era: "auto" | "legacy"): Promise<Client> {
+  const client = new Client({ name: "test", version: "1" }, { versionNegotiation: { mode: era } });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${TOKEN}` } } }));
   return client;
 }
@@ -54,21 +50,28 @@ describe("http", () => {
   });
 
   for (const era of ["auto", "legacy"] as const) {
-    it(`reads and asks approval, ${era} protocol`, async () => {
-      const args = { name: "dockhand_container_action", arguments: { container: "web", action: "restart" } };
+    it(`reads and changes, ${era} protocol`, async () => {
       const count = mock.changes.length;
-      const no = await connect(era, false);
-      assert.ok(!(await no.callTool({ name: "dockhand_list_containers", arguments: {} })).isError);
-      assert.ok((await no.callTool(args)).isError);
-      const mute = await connect(era);
-      assert.ok((await mute.callTool(args)).isError);
-      assert.equal(mock.changes.length, count);
-      const yes = await connect(era, true);
-      assert.ok(!(await yes.callTool(args)).isError);
+      const client = await connect(era);
+      assert.ok(!(await client.callTool({ name: "dockhand_list_containers", arguments: {} })).isError);
+      assert.ok(!(await client.callTool({ name: "dockhand_container_action", arguments: { container: "web", action: "restart" } })).isError);
       assert.equal(mock.changes.length, count + 1);
-      await Promise.all([no, mute, yes].map(c => c.close()));
+      await client.close();
     });
   }
+
+  it("still serves a client that kept its session from before a restart", async () => {
+    const response = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${TOKEN}`,
+        "mcp-session-id": "old", "mcp-protocol-version": "2025-06-18"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+    });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /dockhand_list_containers/);
+  });
 
   it("refuses to start without a strong token", () => {
     const env = { DOCKHAND_URL: "http://x", MCP_TRANSPORT: "http" };

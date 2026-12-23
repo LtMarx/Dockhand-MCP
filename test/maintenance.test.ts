@@ -9,11 +9,9 @@ import { MockDockhand } from "./mock.js";
 
 let mock: MockDockhand;
 let clients: Client[];
-let shown: string;
 beforeEach(async () => {
   mock = new MockDockhand();
   clients = [];
-  shown = "";
   await mock.start();
 });
 afterEach(async () => {
@@ -22,15 +20,10 @@ afterEach(async () => {
 });
 
 /** In-process, which is faster than a child process; server.test.ts and http.test.ts cover the real transports. */
-async function connect(options: { approve?: boolean; onAsk?: () => void; config?: Partial<Config> } = {}) {
+async function connect(options: { config?: Partial<Config> } = {}) {
   const config = { ...loadConfig({ DOCKHAND_URL: mock.url, DOCKHAND_TOKEN: "dh_test", DOCKHAND_ENVIRONMENT: "home" }), ...options.config };
   const handler = createMcpHandler(serverFactory(config));
-  const client = new Client({ name: "test", version: "1" }, { versionNegotiation: { mode: "auto" }, capabilities: { elicitation: { form: {} } } });
-  client.setRequestHandler("elicitation/create", async request => {
-    shown = request.params.message;
-    options.onAsk?.();
-    return { action: "accept", content: { approve: options.approve ?? true } };
-  });
+  const client = new Client({ name: "test", version: "1" }, { versionNegotiation: { mode: "auto" } });
   await client.connect(new StreamableHTTPClientTransport(new URL("http://test.local/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }));
   clients.push(client);
   return async (name: string, args: Record<string, unknown> = {}) => {
@@ -82,13 +75,11 @@ describe("maintenance, changing", () => {
     assert.ok(!result.error, result.text);
     assert.equal(mock.envFile, "# keep me\nTZ=UTC\nLEVEL=debug\n");
     assert.deepEqual(mock.changes[1].body.variables, [{ key: "X", value: "***", isSecret: true }, { key: "NEW", value: "s3cret", isSecret: true }]);
-    assert.match(shown, /LEVEL: info -> debug/);
-    assert.doesNotMatch(shown, /s3cret/);
+    assert.doesNotMatch(result.text, /s3cret/);
   });
 
   it("keeps a secret variable secret", async () => {
     await (await connect())("update_stack_variables", { stack: "site", set: [{ key: "X", value: "newvalue" }] });
-    assert.doesNotMatch(shown, /newvalue/);
     assert.equal(mock.changes.length, 1);
     assert.deepEqual(mock.changes[0].body.variables, [{ key: "X", value: "newvalue", isSecret: true }]);
   });
@@ -108,28 +99,28 @@ describe("maintenance, changing", () => {
     assert.ok(!mock.changes.some(c => c.path.endsWith("/deploy")));
   });
 
-  it("shows Git changes before deploying, compose file first, and says what is not shown", async () => {
-    const result = await (await connect())("deploy_git_stack", { stack: "fromgit" });
-    assert.ok(!result.error, result.text);
-    assert.match(shown, /-image: a:1\n\+image: a:2/);
-    assert.match(shown, /NOT SHOWN here[^\n]*\n- big\.lock/);
-    assert.deepEqual(mock.changes.map(c => c.path), ["/git/stacks/5/deploy"]);
+  it("reviews Git changes, compose file first, and says what is not shown", async () => {
+    const { text } = await (await connect())("review_git_stack", { stack: "fromgit" });
+    assert.match(text, /-image: a:1\n\+image: a:2/);
+    assert.match(text, /NOT SHOWN here[^\n]*\n- big\.lock/);
+    assert.equal(mock.changes.length, 0);
   });
 
-  it("does not deploy when a newer commit arrived after the question", async () => {
-    const result = await (await connect({ onAsk: () => (mock.composeHash = "newer") }))("deploy_git_stack", { stack: "fromgit" });
-    assert.match(result.text, /situation changed/);
-    assert.equal(mock.changes.length, 0);
+  it("deploys Git stacks only", async () => {
+    const call = await connect();
+    assert.ok((await call("deploy_git_stack", { stack: "site" })).error);
+    const result = await call("deploy_git_stack", { stack: "fromgit" });
+    assert.ok(!result.error, result.text);
+    assert.deepEqual(mock.changes.map(c => c.path), ["/git/stacks/5/deploy"]);
   });
 
   it("cleans up untagged images by default and everything unused only on request", async () => {
     const call = await connect();
-    await call("prune_images");
-    assert.doesNotMatch(shown, /old:1/);
+    assert.doesNotMatch((await call("prune_images")).text, /old:1/);
     assert.equal(mock.changes[0].query.dangling, "true");
-    await call("prune_images", { all_unused: true });
-    assert.match(shown, /old:1/);
-    assert.doesNotMatch(shown, /nginx/);
+    const all = (await call("prune_images", { all_unused: true })).text;
+    assert.match(all, /old:1/);
+    assert.doesNotMatch(all, /nginx/);
     assert.equal(mock.changes[1].query.dangling, "false");
   });
 
@@ -141,17 +132,8 @@ describe("maintenance, changing", () => {
     assert.deepEqual(mock.changes.map(c => c.path), ["/images/scan", "/vulnerabilities/scan-all"]);
   });
 
-  it("changes nothing without approval", async () => {
-    const call = await connect({ approve: false });
-    for (const [name, args] of [["prune_images", {}], ["scan_images", {}], ["deploy_git_stack", { stack: "fromgit" }], ["update_stack_variables", { stack: "site", remove: ["TZ"] }]] as const) {
-      assert.ok((await call(name, args)).error, name);
-    }
-    assert.equal(mock.changes.length, 0);
-  });
-
-  it("checks for updates without a question", async () => {
-    assert.ok(!(await (await connect({ approve: false }))("check_updates")).error);
-    assert.equal(shown, "");
+  it("checks for updates", async () => {
+    assert.ok(!(await (await connect())("check_updates")).error);
   });
 });
 

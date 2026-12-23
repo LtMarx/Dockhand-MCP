@@ -1,13 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { createTwoFilesPatch } from "diff";
 import * as z from "zod/v4";
-import { type ApprovalStore, withApproval } from "../approval.js";
-import type { Config, WriteMode } from "../config.js";
+import type { Config } from "../config.js";
 import { type DockhandClient, DockhandError, type Environment } from "../dockhand.js";
 import { editEnvFile } from "../envfile.js";
-import { CHARACTER_LIMIT, json, maskValue, page, pageOf, plain, text } from "../format.js";
+import { CHARACTER_LIMIT, json, page, pageOf, plain, text } from "../format.js";
 import { environment, limit, offset, readAnnotations, stackName } from "./read.js";
-import { APPROVAL_NOTE, bullets, codeOf, confirmationInput, EnvVar, runChange, writeAnnotations } from "./write.js";
+import { bullets, EnvVar, runChange, writeAnnotations } from "./write.js";
 
 interface Image {
   id: string;
@@ -38,15 +37,20 @@ const DIFF_BUDGET = 15_000;
 const gigabytes = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
 const sum = (values: (number | undefined)[]) => values.reduce<number>((total, v) => total + Math.max(0, v ?? 0), 0);
 
-async function reviewGitStack(dockhand: DockhandClient, env: Environment, name: string, signal: AbortSignal) {
+async function gitStack(dockhand: DockhandClient, env: Environment, name: string, signal: AbortSignal): Promise<GitStack> {
   const all = await dockhand.request<GitStack[]>(["git", "stacks"], { query: { env: env.id }, signal });
   const stack = all.find(s => s.stackName === name && s.environmentId === env.id) ?? all.find(s => s.stackName === name);
   if (!stack) throw new DockhandError(`"${name}" is not a Git stack in ${env.name}.`);
+  return stack;
+}
+
+async function reviewGitStack(dockhand: DockhandClient, env: Environment, name: string, signal: AbortSignal): Promise<string> {
+  const stack = await gitStack(dockhand, env, name, signal);
   // Dockhand fetches from the Git server for this, hence the longer wait.
   const review = await dockhand.request<GitReview>(["git", "stacks", String(stack.id), "review"], { signal, timeoutMs: 130_000 });
   if (review.state === "error") throw new DockhandError(`Dockhand could not compare this stack with Git: ${review.error}`);
   if (review.state === "busy") throw new DockhandError("This stack is being synchronised right now. Try again shortly.");
-  return { stack, review, description: describeReview(review) };
+  return describeReview(review);
 }
 
 function describeReview(review: GitReview): string {
@@ -83,7 +87,7 @@ export function registerMaintenanceReadTools(server: McpServer, dockhand: Dockha
     },
     async (_args, ctx) => {
       const signal = ctx.mcpReq.signal;
-      const report: Record<string, unknown> = { dockhand_url: config.url, write_mode: config.writeMode };
+      const report: Record<string, unknown> = { dockhand_url: config.url, read_only: config.readOnly };
       const started = Date.now();
       try {
         await dockhand.request(["health"], { signal, timeoutMs: 10_000 });
@@ -228,20 +232,18 @@ export function registerMaintenanceReadTools(server: McpServer, dockhand: Dockha
     },
     async (args, ctx) => {
       const env = await dockhand.environment(args.environment, ctx.mcpReq.signal);
-      const { description } = await reviewGitStack(dockhand, env, args.stack, ctx.mcpReq.signal);
+      const description = await reviewGitStack(dockhand, env, args.stack, ctx.mcpReq.signal);
       return text(`Git stack ${args.stack} in ${env.name}\n${plain(description)}`);
     }
   );
 }
 
-export function registerMaintenanceWriteTools(server: McpServer, dockhand: DockhandClient, mode: WriteMode, approvals: ApprovalStore): void {
-  const confirmation = confirmationInput(mode);
-
+export function registerMaintenanceWriteTools(server: McpServer, dockhand: DockhandClient): void {
   server.registerTool(
     "dockhand_check_updates",
     {
       title: "Check for image updates now",
-      description: "Ask the image registries now whether newer images exist and refresh Dockhand's list. Changes no containers, so it needs no approval. Can take a minute or more. Read the last result with dockhand_list_updates instead when that is recent enough.",
+      description: "Ask the image registries now whether newer images exist and refresh Dockhand's list. Changes no containers. Can take a minute or more. Read the last result with dockhand_list_updates instead when that is recent enough.",
       inputSchema: z.strictObject({ environment }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
     },
@@ -263,14 +265,13 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
     "dockhand_update_stack_variables",
     {
       title: "Change a stack's variables",
-      description: "Set or remove variables of an existing stack; variables you do not name stay as they are. A variable that is secret stays secret. With redeploy=true the stack is deployed right away (not possible for Git stacks)." + APPROVAL_NOTE,
+      description: "Set or remove variables of an existing stack; variables you do not name stay as they are. A variable that is secret stays secret. With redeploy=true the stack is deployed right away (not possible for Git stacks).",
       inputSchema: z.strictObject({
         environment,
         stack: stackName,
         set: z.array(EnvVar).max(100).default([]).describe("Variables to add or change"),
         remove: z.array(EnvVar.shape.key).max(100).default([]).describe("Names of variables to delete"),
-        redeploy: z.boolean().default(false).describe("Apply right away; false only saves"),
-        ...confirmation
+        redeploy: z.boolean().default(false).describe("Apply right away; false only saves")
       }),
       annotations: writeAnnotations
     },
@@ -316,34 +317,24 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
       }
       if (!file && !storedChanges) throw new DockhandError("Nothing to change: the variables already have these values.");
 
-      const show = (v: { key: string; value: string; isSecret: boolean } | undefined) => (v === undefined ? "(new)" : v.isSecret ? "[hidden]" : maskValue(v.key, v.value) || "(empty)");
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `CHANGE VARIABLES of stack "${args.stack}" on ${env.name}${args.redeploy ? " and redeploy it (with a short interruption)" : " (save only; they apply at the next deploy)"}\n` +
-          bullets("Set", set.map(v => `${v.key}: ${show(existing.get(v.key))} -> ${show(v)}${v.isSecret ? " (secret)" : ""}`)) +
-          bullets("Remove", args.remove),
-        payload: { env: env.id, stack: args.stack, file, nextStored: storedChanges ? nextStored : undefined, redeploy: args.redeploy },
-        execute: async () => {
-          const saved: string[] = [];
-          try {
-            // The file first: its hash check is what detects a change made in the meantime.
-            if (file) {
-              await dockhand.change(["stacks", args.stack, "env", "raw"], { method: "PUT", query, body: file, signal });
-              saved.push("the .env file");
-            }
-            if (storedChanges) {
-              await dockhand.change(["stacks", args.stack, "env"], { method: "PUT", query, body: { variables: nextStored }, signal });
-              saved.push("the variables stored by Dockhand");
-            }
-            const what = `variables of ${args.stack} on ${env.name} saved`;
-            if (!args.redeploy) return json({ result: `Done: ${what}. They apply at the next deploy.` });
-            return await runChange(dockhand, `${what} and stack redeployed`, ["stacks", args.stack, "deploy"], { method: "POST", query, body: { pull: false, forceRecreate: true }, signal });
-          } catch (error) {
-            if (saved.length === 0) throw error;
-            throw new DockhandError(`Only partly done. Already saved: ${saved.join(" and ")}. Then: ${error instanceof Error ? error.message : String(error)}`);
-          }
+      const saved: string[] = [];
+      try {
+        // The file first: its hash check is what detects a change made in the meantime.
+        if (file) {
+          await dockhand.change(["stacks", args.stack, "env", "raw"], { method: "PUT", query, body: file, signal });
+          saved.push("the .env file");
         }
-      }, codeOf(args));
+        if (storedChanges) {
+          await dockhand.change(["stacks", args.stack, "env"], { method: "PUT", query, body: { variables: nextStored }, signal });
+          saved.push("the variables stored by Dockhand");
+        }
+        const what = `variables of ${args.stack} on ${env.name} saved`;
+        if (!args.redeploy) return json({ result: `Done: ${what}. They apply at the next deploy.` });
+        return await runChange(dockhand, `${what} and stack redeployed`, ["stacks", args.stack, "deploy"], { method: "POST", query, body: { pull: false, forceRecreate: true }, signal });
+      } catch (error) {
+        if (saved.length === 0) throw error;
+        throw new DockhandError(`Only partly done. Already saved: ${saved.join(" and ")}. Then: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   );
 
@@ -351,20 +342,16 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
     "dockhand_deploy_git_stack",
     {
       title: "Synchronise and deploy a Git stack",
-      description: "Fetch the newest commit of a Git stack and deploy it. The user sees the commits and file differences." + APPROVAL_NOTE,
-      inputSchema: z.strictObject({ environment, stack: stackName, ...confirmation }),
+      description: "Fetch the newest commit of a Git stack and deploy it. Look at what will change with dockhand_review_git_stack first.",
+      inputSchema: z.strictObject({ environment, stack: stackName }),
       annotations: writeAnnotations
     },
     async (args, ctx) => {
       const signal = ctx.mcpReq.signal;
       const env = await dockhand.environment(args.environment, signal);
       if ((await dockhand.stack(env, args.stack, signal)).ownStack) throw new DockhandError("Refused: Dockhand itself runs in this stack.");
-      const { stack, review, description } = await reviewGitStack(dockhand, env, args.stack, signal);
-      return withApproval(mode, approvals, server, ctx, {
-        summary: `SYNCHRONISE AND DEPLOY GIT STACK "${args.stack}" on ${env.name}\n\nFetches the newest commit and recreates the containers, with a short interruption.\n\n${description}`,
-        payload: { env: env.id, id: stack.id, commit: review.availableCommit },
-        execute: () => runChange(dockhand, `Git stack ${args.stack} deployed on ${env.name}`, ["git", "stacks", String(stack.id), "deploy"], { method: "POST", signal })
-      }, codeOf(args));
+      const stack = await gitStack(dockhand, env, args.stack, signal);
+      return runChange(dockhand, `Git stack ${args.stack} deployed on ${env.name}`, ["git", "stacks", String(stack.id), "deploy"], { method: "POST", signal });
     }
   );
 
@@ -372,11 +359,10 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
     "dockhand_scan_images",
     {
       title: "Scan images for vulnerabilities",
-      description: "Scan one image, or all images of an environment, for known vulnerabilities. Runs a scanner on the Docker host, which costs CPU and disk space for a while. Read the outcome with dockhand_list_vulnerabilities." + APPROVAL_NOTE,
+      description: "Scan one image, or all images of an environment, for known vulnerabilities. Runs a scanner on the Docker host, which costs CPU and disk space for a while. Read the outcome with dockhand_list_vulnerabilities.",
       inputSchema: z.strictObject({
         environment,
-        image: z.string().min(1).optional().describe("Image name with tag as shown by dockhand_list_resources; leave out to scan all images"),
-        ...confirmation
+        image: z.string().min(1).optional().describe("Image name with tag as shown by dockhand_list_resources; leave out to scan all images")
       }),
       annotations: { ...writeAnnotations, destructiveHint: false }
     },
@@ -386,19 +372,13 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
       const images = await dockhand.request<Image[]>(["images"], { query: { env: env.id }, signal });
       if (args.image && !images.some(i => i.tags?.includes(args.image!))) throw new DockhandError(`Image "${args.image}" does not exist in ${env.name}.`);
       const target = args.image ?? `all ${images.length} images`;
-      return withApproval(mode, approvals, server, ctx, {
-        summary: `SCAN ${target} on ${env.name} for vulnerabilities\n\nRuns Dockhand's scanner on the Docker host, which uses CPU, memory and disk space for a while.${args.image ? "" : " With many images this can take long."} Your containers are not changed.`,
-        payload: { env: env.id, image: args.image },
-        execute: async () => {
-          const outcome = await dockhand.change(args.image ? ["images", "scan"] : ["vulnerabilities", "scan-all"], {
-            method: "POST", query: { env: env.id }, body: args.image ? { imageName: args.image } : undefined, signal
-          });
-          return json({
-            result: outcome.finished ? `Done: scanned ${target}. Read the outcome with dockhand_list_vulnerabilities.` : `Still scanning ${target}. Follow it with dockhand_get_job.`,
-            job_id: outcome.finished ? undefined : outcome.jobId
-          });
-        }
-      }, codeOf(args));
+      const outcome = await dockhand.change(args.image ? ["images", "scan"] : ["vulnerabilities", "scan-all"], {
+        method: "POST", query: { env: env.id }, body: args.image ? { imageName: args.image } : undefined, signal
+      });
+      return json({
+        result: outcome.finished ? `Done: scanned ${target}. Read the outcome with dockhand_list_vulnerabilities.` : `Still scanning ${target}. Follow it with dockhand_get_job.`,
+        job_id: outcome.finished ? undefined : outcome.jobId
+      });
     }
   );
 
@@ -406,11 +386,10 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
     "dockhand_prune_images",
     {
       title: "Clean up unused images",
-      description: "Delete images that no container uses, to free disk space. By default only untagged leftovers. Never touches volumes or containers." + APPROVAL_NOTE,
+      description: "Delete images that no container uses, to free disk space. By default only untagged leftovers. Never touches volumes or containers.",
       inputSchema: z.strictObject({
         environment,
-        all_unused: z.boolean().default(false).describe("Also delete tagged images without a container, such as those of stacks that are down"),
-        ...confirmation
+        all_unused: z.boolean().default(false).describe("Also delete tagged images without a container, such as those of stacks that are down")
       }),
       annotations: writeAnnotations
     },
@@ -419,23 +398,13 @@ export function registerMaintenanceWriteTools(server: McpServer, dockhand: Dockh
       const env = await dockhand.environment(args.environment, signal);
       const tagged = (i: Image) => (i.tags ?? []).some(t => t !== "<none>:<none>");
       const candidates = (await dockhand.request<Image[]>(["images"], { query: { env: env.id }, signal }))
-        .filter(i => !i.containers && (args.all_unused || !tagged(i)))
-        .sort((a, b) => a.id.localeCompare(b.id));
+        .filter(i => !i.containers && (args.all_unused || !tagged(i)));
       if (candidates.length === 0) return text(`There is nothing to clean up in ${env.name}.`);
-      return withApproval(mode, approvals, server, ctx, {
-        summary:
-          `DELETE ${args.all_unused ? "ALL UNUSED" : "UNTAGGED"} IMAGES on ${env.name}\n\n` +
-          `Expected: ${candidates.length} images, at most ${gigabytes(sum(candidates.map(i => i.size)))}. Docker decides at that moment what is unused.\n` +
-          (args.all_unused ? "Images you built yourself are gone for good; others must be downloaded again when needed.\n" : "") +
-          bullets("Images", candidates.map(i => `${tagged(i) ? i.tags!.join(", ") : `untagged ${i.id.slice(0, 19)}`} (${gigabytes(i.size ?? 0)})`)),
-        payload: { env: env.id, all: args.all_unused, ids: candidates.map(i => i.id) },
-        execute: async () => {
-          const outcome = await dockhand.change(["prune", "images"], { method: "POST", query: { env: env.id, dangling: !args.all_unused }, signal });
-          if (!outcome.finished) return json({ result: "Still cleaning up. Follow it with dockhand_get_job.", job_id: outcome.jobId });
-          const freed = (outcome.output as { result?: { result?: { SpaceReclaimed?: number } } }).result?.result?.SpaceReclaimed;
-          return json({ result: `Done: images cleaned up on ${env.name}`, freed: freed === undefined ? "unknown" : gigabytes(freed) });
-        }
-      }, codeOf(args));
+      const names = candidates.map(i => (tagged(i) ? i.tags!.join(", ") : `untagged ${i.id.slice(0, 19)}`));
+      const outcome = await dockhand.change(["prune", "images"], { method: "POST", query: { env: env.id, dangling: !args.all_unused }, signal });
+      if (!outcome.finished) return json({ result: "Still cleaning up. Follow it with dockhand_get_job.", job_id: outcome.jobId });
+      const freed = (outcome.output as { result?: { result?: { SpaceReclaimed?: number } } }).result?.result?.SpaceReclaimed;
+      return json({ result: `Done: images cleaned up on ${env.name}`, freed: freed === undefined ? "unknown" : gigabytes(freed), unused_before: names });
     }
   );
 }

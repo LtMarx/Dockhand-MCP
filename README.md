@@ -1,6 +1,6 @@
 # Dockhand MCP
 
-Een eigen MCP-server waarmee Claude via [Dockhand](https://github.com/Finsys/dockhand) je Docker-hosts kan bekijken. Claude kan ook stacks en containers aanmaken of wijzigen, maar alleen nadat jij het plan hebt goedgekeurd.
+Een eigen MCP-server waarmee Claude via [Dockhand](https://github.com/Finsys/dockhand) je Docker-hosts kan bekijken. Claude kan ook stacks en containers aanmaken en wijzigen. **De server vraagt daarbij niet om goedkeuring**; zie [Wijzigingen](#wijzigingen).
 
 ## Installeren als container
 
@@ -33,7 +33,7 @@ claude mcp add --transport http dockhand http://192.168.1.10:8765/mcp \
   --header "Authorization: Bearer HET_MCP_AUTH_TOKEN"
 ```
 
-De container heeft geen Docker-socket, volumes of extra rechten nodig. Wie het `MCP_AUTH_TOKEN` heeft, kan ook wijzigingen goedkeuren. Het verkeer is onversleuteld: gebruik hem alleen op je eigen netwerk of via VPN, of zet er een reverse proxy met HTTPS voor. Zet de poort niet open naar internet.
+De container heeft geen Docker-socket, volumes of extra rechten nodig. Wie het `MCP_AUTH_TOKEN` heeft, kan je Docker-hosts beheren. Het verkeer is onversleuteld: gebruik hem alleen op je eigen netwerk of via VPN, of zet er een reverse proxy met HTTPS voor. Zet de poort niet open naar internet.
 
 De container heeft een health check die elke 30 seconden kijkt of de server antwoordt. Een storing bij Dockhand telt daarin bewust niet mee; daarvoor is de tool `dockhand_check_connection`.
 
@@ -75,21 +75,17 @@ claude mcp add dockhand --scope user \
 | `DOCKHAND_URL` | Adres van Dockhand (verplicht) |
 | `DOCKHAND_TOKEN` | API-token; weglaten kan alleen als Dockhand geen login gebruikt |
 | `DOCKHAND_ENVIRONMENT` | Standaardomgeving, naam of id; handig bij meerdere hosts |
-| `DOCKHAND_WRITE_MODE` | `approve` (standaard), `client` of `off`, zie hieronder |
+| `DOCKHAND_WRITE_MODE` | `on` (standaard) of `off` (alleen lezen; de schrijftools bestaan dan niet) |
 | `MCP_TRANSPORT` | `stdio` (standaard) of `http`; de container gebruikt `http` |
 | `MCP_AUTH_TOKEN` | Verplicht bij `http`, minstens 32 tekens |
 | `MCP_PORT` | Poort bij `http`, standaard 8765 |
 | `MCP_BIND_IP` | Alleen in `compose.yaml`: het adres van de host waarop de poort opengaat |
 
-## Goedkeuring van wijzigingen
+## Wijzigingen
 
-| Stand | Werking |
-|---|---|
-| `approve` | De server vraagt jou rechtstreeks om akkoord (MCP *elicitation*). Claude kan dit niet zelf beantwoorden. Kan je Claude-app zulke vragen niet tonen, dan gebeurt er niets. |
-| `client` | Voor apps zonder elicitation. De eerste aanroep geeft een voorbeeld, de tweede voert uit. **Zwakker:** Claude kan de tweede aanroep zelf doen. De toestemmingsvraag van je app is dan de echte rem, dus kies daar nooit "altijd toestaan" voor de schrijftools. |
-| `off` | Alleen lezen; de schrijftools bestaan niet. |
+Een wijziging wordt meteen uitgevoerd. Wil je er een rem op, regel die dan buiten deze server: in de toestemmingsinstellingen van je Claude-app, in een MCP-proxy zoals MetaMCP (schrijftools uitzetten), of met `DOCKHAND_WRITE_MODE=off`. De schrijftools zijn herkenbaar aan `readOnlyHint: false`.
 
-Je ziet het hele compose-bestand of de verschillen, plus de bevindingen van Dockhands eigen controle. Een akkoord geldt één keer, tien minuten, en alleen voor precies dat plan. Is de situatie intussen veranderd, dan vervalt het.
+De bevindingen van Dockhands eigen controle en de verschillen in een compose-bestand staan in het resultaat, dus na de wijziging. Vooraf kijken kan met `validate_compose` en `review_git_stack`.
 
 De server weigert altijd:
 
@@ -97,14 +93,14 @@ De server weigert altijd:
 - volumes of stackbestanden verwijderen, en een draaiende container verwijderen;
 - de container of stack van Dockhand zelf wijzigen;
 - het compose-bestand van een Git-stack wijzigen;
-- compose-bestanden met `include` of `extends` uit een ander bestand, want die inhoud zie je niet;
+- compose-bestanden met `include` of `extends` uit een ander bestand, want die inhoud is hier niet te zien;
 - losse containers met `privileged`. In een compose-bestand kan het wel; Dockhands controle meldt het dan.
 
 Commando's uitvoeren in containers (`exec`) zit er bewust niet in.
 
 ## Goed om te weten
 
-- **De token is krachtig.** In de gratis editie van Dockhand is elke gebruiker beheerder. De goedkeuring zit in deze server, niet in de token: een programma dat de token kan lezen, kan Dockhand rechtstreeks aanspreken. Bewaar hem dus niet in een project waarin Claude vrij commando's mag uitvoeren.
+- **De token is krachtig.** In de gratis editie van Dockhand is elke gebruiker beheerder. De weigeringen hierboven zitten in deze server, niet in de token: een programma dat de token kan lezen, kan Dockhand rechtstreeks aanspreken. Bewaar hem dus niet in een project waarin Claude vrij commando's mag uitvoeren.
 - **Geheimen.** Variabelen die geheim zijn of zo heten, worden verborgen. Dat is een inschatting op naam. Logs en compose-bestanden gaan ongefilterd naar Claude, dus ook een wachtwoord dat daarin staat.
 - **Netwerk.** Zonder container opent de server geen netwerkpoort. Als container luistert hij op poort 8765 en weigert hij alles zonder `MCP_AUTH_TOKEN`, behalve `/health`.
 
@@ -125,7 +121,7 @@ Alle namen beginnen met `dockhand_`.
 | `list_resources`, `get_disk_usage` | Images, netwerken, volumes en schijfgebruik |
 | `list_updates`, `list_vulnerabilities`, `list_events`, `get_job` | Updates, kwetsbaarheden, gebeurtenissen, lopende taken |
 
-**Wijzigen, na goedkeuring**
+**Wijzigen**
 
 | Tool | Wat |
 |---|---|
@@ -135,8 +131,7 @@ Alle namen beginnen met `dockhand_`.
 | `create_container`, `container_action` | Losse containers |
 | `scan_images` | Images scannen op kwetsbaarheden |
 | `prune_images` | Ongebruikte images opruimen |
-
-`check_updates` vraagt geen goedkeuring: hij raadpleegt alleen de registries en ververst de lijst in Dockhand. In de stand `off` bestaat hij niet.
+| `check_updates` | Nu bij de registries controleren; ververst alleen de lijst in Dockhand |
 
 Draait deze server zelf als Git-stack en laat je Claude die deployen, dan valt de verbinding even weg omdat de container opnieuw start. De deploy loopt in Dockhand door.
 
